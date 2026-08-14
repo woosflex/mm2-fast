@@ -100,6 +100,32 @@ PROG_EXTRA=	sdust minimap2-lite
 LIBS=		-lm -lz -lpthread -Lext/TAL/ext/safestringlib -lsafestring $(STATIC_GCC)
 SAFE_STR_LIB=    ext/TAL/ext/safestringlib/libsafestring.a
 
+# --- TracEon backend (optional; default off) ---
+# TRACEON=1 backs mm2-fast's per-bucket khash_t(idx) minimizer table with
+# TracEon's traceon_kmer C API (libtraceon_kmer.a, see
+# https://github.com/woosflex/TracEon). mm2-fast compiles every TU as C++
+# (g++), so no separate C/C++ link split is needed: the final executable link
+# already runs through $(CXX), which resolves libstdc++/libtraceon_kmer
+# symbols. TRACEON_INC/TRACEON_LIB point at the TracEon include dir and build
+# dir and are overridable on the command line. `make arch=native TRACEON=1`
+# builds the traceon binary; plain `make arch=native` stays byte-for-byte on
+# the stock khash path.
+#
+# The same TRACEON_BACKEND build additionally gains the TRC2 ".tcache"
+# zero-rebuild cache (mm_traceon_cache.c + the CRC32C shim mm_traceon_crc.cpp):
+# a .tcache file stores each bucket's minimizer entries as khash-style
+# open-addressing slot arrays, so `minimap2 ref.tcache reads.fq` mmap()s the
+# index and points the buckets at the mapped arrays — zero table rebuild.
+TRACEON ?= 0
+CXX ?= g++
+TRACEON_INC ?= $(HOME)/agent_workspace/TracEon/include
+TRACEON_LIB ?= $(HOME)/agent_workspace/TracEon/build
+ifeq ($(TRACEON),1)
+CPPFLAGS += -DTRACEON_BACKEND -I$(TRACEON_INC)
+LIBS += -L$(TRACEON_LIB) -ltraceon_kmer
+OBJS += mm_traceon_cache.o mm_traceon_crc.o
+endif
+
 CC=$(CXX)
 ifeq ($(CC), g++)
 	CC=g++ -std=c++11
@@ -131,13 +157,24 @@ ifneq ($(tsan),)
 	LIBS+=-fsanitize=thread
 endif
 
-.PHONY:all extra clean depend
-.SUFFIXES:.c .o
+.PHONY:all extra clean depend FORCE
+.SUFFIXES:.c .o .cpp
 
 .c.o:
 		$(CC) -c $(CFLAGS) $(CPPFLAGS) $(INCLUDES) $< -o $@
 
 all:$(PROG)
+
+# Rebuild all objects when the compile flags change (switching modes with
+# `make` vs `make TRACEON=1`): make does not otherwise notice -D/-I changes,
+# so a stale-mode object mix would silently link into the wrong backend. The
+# stamp file records the effective flags; its mtime only moves when the flags
+# actually change.
+BUILD_FLAGS = $(CFLAGS) $(CPPFLAGS) $(INCLUDES)
+FORCE:
+.build_flags: FORCE
+	@echo '$(BUILD_FLAGS)' | cmp -s - $@ || echo '$(BUILD_FLAGS)' > $@
+$(OBJS): .build_flags
 
 extra:all $(PROG_EXTRA)
 
@@ -148,10 +185,17 @@ minimap2-lite:example.o libminimap2.a
 		$(CC) $(CFLAGS) $< -o $@ -L. -lminimap2 $(LIBS)
 
 libminimap2.a:$(OBJS)
-		$(AR) -csru $@ $(OBJS)
+		$(AR) -csr $@ $(OBJS) # NB: no -u: ar -u compares member mtimes at second granularity and can silently keep a stale member when a mode-switch rebuild lands in the same second
 
 sdust:sdust.c kalloc.o kalloc.h kdq.h kvec.h kseq.h ketopt.h sdust.h
 		$(CC) -D_SDUST_MAIN $(CFLAGS) $< kalloc.o -o $@ -lz
+
+# The CRC32C shim is the only TU compiled with C++17: TracEon's Crc32c.h uses
+# constexpr lambdas/array generation. -DTRACEON_HAS_AVX2 unlocks the SSE4.2
+# crc32 instruction path (the function carries a target("sse4.2") attribute,
+# so no global -msse4.2 is needed). Only referenced in TRACEON builds.
+mm_traceon_crc.o:mm_traceon_crc.cpp
+		$(CXX) -c -g -Wall -O2 -std=c++17 -DTRACEON_HAS_AVX2 -I$(TRACEON_INC) $< -o $@
 
 multi:
 		rm -f *.o libminimap2.a; cd ext/TAL/ext/safestringlib/ && $(MAKE) clean;
@@ -210,7 +254,7 @@ $(SAFE_STR_LIB):
 	cd ext/TAL/ext/safestringlib/ && $(MAKE) clean && $(MAKE) CC=gcc directories libsafestring.a
 
 clean:
-		rm -fr gmon.out *.o a.out $(PROG) $(PROG_EXTRA) *~ *.a *.dSYM build dist mappy*.so mappy.c python/mappy.c mappy.egg* minimap2.avx  minimap2.avx2  minimap2.avx512bw  minimap2.sse41  minimap2.sse42
+		rm -fr gmon.out *.o a.out $(PROG) $(PROG_EXTRA) *~ *.a *.dSYM build dist mappy*.so mappy.c python/mappy.c mappy.egg* minimap2.avx  minimap2.avx2  minimap2.avx512bw  minimap2.sse41  minimap2.sse42 .build_flags
 
 depend:
 		(LC_ALL=C; export LC_ALL; makedepend -Y -- $(CFLAGS) $(CPPFLAGS) -- *.c)

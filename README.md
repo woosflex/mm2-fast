@@ -61,6 +61,33 @@ To compile mm2-fast with all optimizations turned off and switch back to default
 make clean && make no_opt=1
 ```
 
+### TracEon backend (optional; default off)
+
+`make TRACEON=1` (with `arch=native` or another `arch=` flag) replaces mm2-fast's
+per-bucket khash minimizer table with TracEon's `traceon_kmer` C API
+(`libtraceon_kmer.a`, see https://github.com/woosflex/TracEon;
+`TRACEON_INC`/`TRACEON_LIB` point at TracEon's include/build dirs and are
+overridable). The stock build (`make`, `make arch=native`, ...) is unchanged:
+plain `make` stays on the pure khash path, and the two backends produce
+byte-identical PAF/SAM output.
+
+```sh
+make clean && make arch=native TRACEON=1
+```
+
+The same TRACEON build also gains the TRC2 `".tcache"` zero-rebuild index cache:
+`./minimap2 -d ref.tcache ref.fa` writes an mmap-loadable open-addressing
+format (whole-file CRC32C integrity check on load), so recurring runs
+`./minimap2 ref.tcache reads.fq` skip the load-time table rebuild entirely.
+
+The LISA learned-index modes (`make lhash=1`, `make lhash_index=1`) are an
+INDEPENDENT comparator and are NOT wired into the TracEon backend: they
+operate on the stock khash table layout (seed.c's `mm_idx_get_batched` path,
+main.c's `lisa_hash` construction, index.c's `mm_idx_dump_hash` training-data
+dump) and remain fully buildable in the stock build. The TracEon/tcache modes
+apply only to the default per-bucket `mm_idx_get` lookup path, so a LISA build
+and a TRACEON build can be compared side by side as separate binaries.
+
 ### Running on docker image
 
 ```sh 
